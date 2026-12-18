@@ -13,6 +13,11 @@ import org.maplibre.android.maps.*
 import org.maplibre.android.geometry.*
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.annotations.MarkerOptions
+import org.maplibre.android.annotations.PolylineOptions
+import org.json.JSONArray
+import org.json.JSONObject
+import kotlin.concurrent.thread
+import java.net.URL
 import org.maplibre.android.offline.*
 
 class MainActivity : ComponentActivity() {
@@ -21,6 +26,12 @@ class MainActivity : ComponentActivity() {
  private var map: MapLibreMap? = null
  private var ready by mutableStateOf(false)
  private var selected by mutableStateOf<LatLng?>(null)
+ private var points by mutableStateOf<List<LatLng>>(emptyList())
+ private var route by mutableStateOf<List<LatLng>>(emptyList())
+ private var routed by mutableStateOf(false)
+ private fun decode(a:JSONArray):List<LatLng> = (0 until a.length()).map { val v=a.getJSONArray(it); LatLng(v.getDouble(1),v.getDouble(0)) }
+ private fun encode(p:List<LatLng>)=JSONArray().apply { p.forEach { put(JSONArray().put(it.longitude).put(it.latitude)) } }
+ private fun save(){getSharedPreferences("trip",MODE_PRIVATE).edit().putString("points",encode(points).toString()).putString("route",encode(route).toString()).putBoolean("routed",routed).apply() }
  private var status by mutableStateOf("Select a destination")
  private var active: OfflineRegion? = null
  private var busy by mutableStateOf(false)
@@ -28,13 +39,13 @@ class MainActivity : ComponentActivity() {
   super.onCreate(savedInstanceState)
   MapLibre.getInstance(this)
   val prefs = getSharedPreferences("trip", MODE_PRIVATE)
-  if(prefs.contains("lat")) selected=LatLng(Double.fromBits(prefs.getLong("lat",0)),Double.fromBits(prefs.getLong("lon",0)))
+  points=decode(JSONArray(prefs.getString("points","[]") ?: "[]")); route=decode(JSONArray(prefs.getString("route","[]") ?: "[]")); routed=prefs.getBoolean("routed",false);selected=points.lastOrNull()
   view=MapView(this).apply { onCreate(savedInstanceState) }
   view.getMapAsync { m ->
    map=m; move(selected ?: LatLng(26.36,43.98))
    m.setStyle(styleUrl) { ready=true; selected?.let { mark(it) } }
    m.addOnMapClickListener { p ->
-    if(!busy) { selected=p; active=null; prefs.edit().putLong("lat",p.latitude.toBits()).putLong("lon",p.longitude.toBits()).apply(); mark(p) }; true
+    if(!busy) { selected=p; active=null; points=points+p;route=points;routed=false;save();mark(p);status="Manual sketch — not a verified road" }; true
    }
   }
   setContent { MaterialTheme { Surface { Column(Modifier.fillMaxSize().systemBarsPadding()) {
@@ -47,20 +58,42 @@ class MainActivity : ComponentActivity() {
    Column(Modifier.padding(16.dp)) {
     Text(selected?.let { "%.5f, %.5f".format(it.latitude,it.longitude) } ?: "Tap map to select")
     Text(status)
+    Text("Waypoints: "+points.size+" • "+if(routed) "Road route" else "Manual sketch")
     Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-     Button(onClick={download()},enabled=ready && selected!=null && !busy) { Text("Download / resume") }
+     OutlinedButton(onClick={calculate()},enabled=points.size in 2..20 && !busy) { Text("Road route") }
+     OutlinedButton(onClick={points=emptyList();route=emptyList();selected=null;active=null;routed=false;save();map?.clear();status="Select start"},enabled=!busy) { Text("Clear") }
+    }
+    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+     Button(onClick={download()},enabled=ready && route.size>=2 && !busy) { Text("Download / resume") }
      OutlinedButton(onClick={active?.setDownloadState(OfflineRegion.STATE_INACTIVE);busy=false;status="Paused"},enabled=busy && active!=null) { Text("Pause") }
     }
    }
   } } } }
  }
  private fun move(p:LatLng) { map?.cameraPosition=CameraPosition.Builder().target(p).zoom(11.0).build() }
- private fun mark(p:LatLng) { map?.clear();map?.addMarker(MarkerOptions().position(p).title("Destination")) }
+ private fun mark(p:LatLng) { map?.clear();points.forEachIndexed { i,v -> map?.addMarker(MarkerOptions().position(v).title(if(i==0) "Start" else "Waypoint "+i)) };if(route.size>=2) map?.addPolyline(PolylineOptions().addAll(route).color(if(routed) android.graphics.Color.BLUE else android.graphics.Color.RED).width(5f)) }
+ private fun calculate(){
+  busy=true;status="Requesting online road route"
+  val coords=points.joinToString(";") { "${it.longitude},${it.latitude}" }
+  thread {
+   try {
+    val c=URL("https://routing.openstreetmap.de/routed-car/route/v1/driving/$coords?overview=full&geometries=geojson").openConnection() as java.net.HttpURLConnection
+    c.connectTimeout=15000;c.readTimeout=20000;c.setRequestProperty("User-Agent","DesertMapsPOC/1.0")
+    val json=try {JSONObject(c.inputStream.bufferedReader().use {it.readText()})} finally {c.disconnect()}
+    val result=json.getJSONArray("routes").getJSONObject(0)
+    val geometry=decode(result.getJSONObject("geometry").getJSONArray("coordinates"))
+    runOnUiThread {route=geometry;routed=true;active=null;save();selected?.let {mark(it)};status="Road route: %.1f km (verify desert access)".format(result.getDouble("distance")/1000);busy=false}
+   } catch(e:Exception){runOnUiThread {status="No road route available. Manual sketch only.";busy=false}}
+  }
+ }
  private fun download() {
-  val p=selected ?: return
+  if(route.size<2) return
   if(active!=null) {busy=true;active?.setDownloadState(OfflineRegion.STATE_ACTIVE);return}
   busy=true;status="Preparing region"
-  val bounds=LatLngBounds.Builder().include(LatLng(p.latitude-.04,p.longitude-.04)).include(LatLng(p.latitude+.04,p.longitude+.04)).build()
+  val south=route.minOf {it.latitude}-.025;val north=route.maxOf {it.latitude}+.025
+  val west=route.minOf {it.longitude}-.025;val east=route.maxOf {it.longitude}+.025
+  if(north-south>1.0 || east-west>1.0){busy=false;status="Route too large for POC; choose a shorter segment";return}
+  val bounds=LatLngBounds.Builder().include(LatLng(south,west)).include(LatLng(north,east)).build()
   val def=OfflineTilePyramidRegionDefinition(styleUrl,bounds,9.0,14.0,resources.displayMetrics.density)
   OfflineManager.getInstance(this).createOfflineRegion(def,"desert-poc".toByteArray(),object:OfflineManager.CreateOfflineRegionCallback {
    override fun onCreate(region:OfflineRegion) {
