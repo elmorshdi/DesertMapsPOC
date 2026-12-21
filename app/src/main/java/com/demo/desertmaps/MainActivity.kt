@@ -30,14 +30,24 @@ import org.maplibre.geojson.FeatureCollection
 class MainActivity : ComponentActivity() {
  private val styleUrl = "https://tiles.openfreemap.org/styles/liberty"
  private lateinit var view: MapView
- private var map: MapLibreMap? = null
+ private var map by mutableStateOf<MapLibreMap?>(null)
+ private lateinit var labels: PlaceLabels
+ private val gazetteer by lazy { Gazetteer.read(applicationContext.assets.open("SA.txt")) }
+ private var count by mutableStateOf(0)
+ private fun refreshLabels() {
+  if(count>0 && !isDestroyed) map?.let { labels.refresh(it,gazetteer) }
+ }
  private var ready by mutableStateOf(false)
  private data class Hit(val name:String,val point:LatLng)
  private var query by mutableStateOf("")
  private var hits by mutableStateOf<List<Hit>>(emptyList())
  private var searching by mutableStateOf(false)
  private fun search(online:Boolean){
-  val q=query.trim();if(q.isEmpty())return
+  val q=query.trim();if(Gazetteer.key(q).isEmpty())return
+  (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+   .hideSoftInputFromWindow(view.windowToken,0)
+  val center=map?.cameraPosition?.target ?: LatLng(25.27,46.63)
+  val useIndex=count>0
   searching=true;hits=emptyList()
   thread {
    val found=mutableListOf<Hit>()
@@ -45,34 +55,40 @@ class MainActivity : ComponentActivity() {
    try {
     val parts=q.split(",").map {it.trim().toDoubleOrNull()}
     if(parts.size==2 && parts[0]!=null && parts[1]!=null && parts[0]!! in -90.0..90.0 && parts[1]!! in -180.0..180.0) found.add(Hit(q,LatLng(parts[0]!!,parts[1]!!)))
+    if(found.isEmpty() && useIndex) {
+     for(p in gazetteer.search(q,center.latitude,center.longitude)) {
+      val detail=java.lang.String.format(java.util.Locale.US,"%.4f, %.4f",p.lat,p.lon)
+      found.add(Hit(p.name+" · "+detail, LatLng(p.lat,p.lon)))
+     }
+    }
     val file=java.io.File(filesDir,"desert.geojson")
     if(file.exists()){
      val a=JSONObject(file.readText()).getJSONArray("features")
      for(i in 0 until a.length()){
       val f=a.getJSONObject(i);val name=f.getJSONObject("properties").optString("name")
-      if(name.isBlank() || !name.contains(q,true))continue
+      if(name.isBlank() || !Gazetteer.key(name).contains(Gazetteer.key(q)))continue
       val g=f.getJSONObject("geometry");val c=g.getJSONArray("coordinates")
       val p=if(g.getString("type")=="Point") c else c.getJSONArray(c.length()/2)
       found.add(Hit(name,LatLng(p.getDouble(1),p.getDouble(0))))
      }
     }
-    if(online && found.none {it.name==q && q.contains(",")}){
+    if(online && !q.contains(",")){
      val encoded=java.net.URLEncoder.encode(q,"UTF-8")
      val c=URL("https://photon.komoot.io/api/?q=$encoded&limit=15&bbox=34,16,56,33").openConnection() as java.net.HttpURLConnection
      c.connectTimeout=10000;c.readTimeout=15000;c.setRequestProperty("User-Agent","DesertMapsPOC/1.0")
      val a=try {JSONObject(c.inputStream.bufferedReader().use {it.readText()}).getJSONArray("features")} finally {c.disconnect()}
      for(i in 0 until a.length()){
       val f=a.getJSONObject(i);val props=f.getJSONObject("properties");val p=f.getJSONObject("geometry").getJSONArray("coordinates")
-      if(props.optString("countrycode").equals("SA",true))found.add(Hit(props.optString("name",q),LatLng(p.getDouble(1),p.getDouble(0))))
+      if(props.optString("countrycode").equals("SA",true))found.add(0,Hit(props.optString("name",q),LatLng(p.getDouble(1),p.getDouble(0))))
      }
     }
    }catch(e:Exception){failure=true}
-   runOnUiThread {hits=found.distinctBy {it.name to it.point}.take(15);searching=false;status=if(failure) "Search limited to saved results" else if(hits.isEmpty()) "No matching places" else "Select a place"}
+   runOnUiThread {if(isDestroyed)return@runOnUiThread; hits=found.distinctBy {it.name to it.point}.take(15);searching=false;status=if(failure) "Search limited to saved results" else if(hits.isEmpty()) "No matching places" else "Select a place"}
   }
  }
  private fun selectHit(hit:Hit){
   if(busy)return
-  selected=hit.point;points=points+hit.point;route=points;routed=false;active=null;save();mark(hit.point);move(hit.point);hits=emptyList();status="Added "+hit.name
+  selected=hit.point;points=points+hit.point;route=points;routed=false;active=null;save();mark(hit.point);move(hit.point);hits=emptyList();status=if(sample && (hit.point.latitude !in 25.15..25.46 || hit.point.longitude !in 46.53..47.09)) "خارج عينة الثمامة · استخدم Base map" else "Added "+hit.name
  }
  private var selected by mutableStateOf<LatLng?>(null)
  private var points by mutableStateOf<List<LatLng>>(emptyList())
@@ -90,46 +106,97 @@ class MainActivity : ComponentActivity() {
   val prefs = getSharedPreferences("trip", MODE_PRIVATE)
   points=decode(JSONArray(prefs.getString("points","[]") ?: "[]")); route=decode(JSONArray(prefs.getString("route","[]") ?: "[]")); routed=prefs.getBoolean("routed",false);selected=points.lastOrNull()
   view=MapView(this).apply { onCreate(savedInstanceState) }
+  labels=PlaceLabels(this)
+  labels.addOnLayoutChangeListener { _,_,_,_,_,_,_,_,_ -> refreshLabels() }
+  thread {
+   val total=runCatching { gazetteer.places.size }.getOrDefault(-1)
+   runOnUiThread { if(!isDestroyed){ count=total; refreshLabels() } }
+  }
   view.getMapAsync { m ->
    map=m; move(selected ?: LatLng(26.36,43.98))
-   m.setStyle(styleUrl) { ready=true; restoreDesert(); selected?.let { mark(it) } }
+   m.addOnCameraMoveStartedListener { labels.clearLabels() }
+   m.addOnCameraIdleListener { refreshLabels() }
+   switchMap(getSharedPreferences("trip", MODE_PRIVATE).getBoolean("sample",points.isEmpty()))
    m.addOnMapClickListener { p ->
     if(!busy) { selected=p; active=null; points=points+p;route=points;routed=false;save();mark(p);status="Manual sketch — not a verified road" }; true
    }
   }
   setContent { MaterialTheme { Surface { Column(Modifier.fillMaxSize().systemBarsPadding()) {
-   Text("Desert Maps • POC",style=MaterialTheme.typography.headlineSmall,modifier=Modifier.padding(16.dp))
-   Row(Modifier.padding(12.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-    OutlinedButton(onClick={move(LatLng(26.36,43.98))}) { Text("Qassim") }
-    OutlinedButton(onClick={move(LatLng(25.27,46.63))}) { Text("Thumamah") }
+   Text(when {
+    count>0 -> "GeoNames · CC BY 4.0 · $count places · geonames.org"
+    count<0 -> "GeoNames unavailable · cached features only"
+    else -> "Loading local names…"
+   },style=MaterialTheme.typography.bodySmall,modifier=Modifier.padding(6.dp))
+   Row(Modifier.padding(horizontal=8.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+    if(!sample) TextButton(onClick={move(LatLng(26.36,43.98))}) { Text("Qassim") }
+    if(!sample) TextButton(onClick={move(LatLng(25.27,46.63))}) { Text("Thumamah") }
+    if(sample) TextButton(onClick={move(LatLng(25.27,46.63))}) { Text("عرض الثمامة") }
+    TextButton(onClick={switchMap(!sample)},enabled=!busy && map!=null){Text(if(sample) "Base map" else "Offline demo")}
    }
    Row(Modifier.padding(horizontal=8.dp),horizontalArrangement=Arrangement.spacedBy(4.dp)){
     OutlinedTextField(value=query,onValueChange={query=it},modifier=Modifier.weight(1f),singleLine=true,label={Text("بحث / Search")})
-    TextButton(onClick={search(true)},enabled=!searching && !busy){Text("Online")}
-    TextButton(onClick={search(false)},enabled=!searching && !busy){Text("Offline")}
+    if(!sample) TextButton(onClick={search(true)},enabled=!sample && count!=0 && !searching && !busy){Text("Online")}
+    TextButton(onClick={search(false)},enabled=count!=0 && !searching && !busy){Text("بحث محلي")}
    }
    if(hits.isNotEmpty()) {
     androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max=144.dp)){
-     items(hits.size){i-> TextButton(onClick={selectHit(hits[i])},enabled=!busy){Text(hits[i].name)}}
+     items(hits.size){i->
+      val hit=hits[i]
+      TextButton(onClick={selectHit(hit)},enabled=!busy){Text(hit.name)}
+     }
     }
    }
-   AndroidView(factory={view},modifier=Modifier.weight(1f).fillMaxWidth())
-   Column(Modifier.padding(16.dp)) {
+   Box(Modifier.weight(1f).fillMaxWidth()) {
+    AndroidView(factory={view},modifier=Modifier.fillMaxSize())
+    AndroidView(factory={labels},modifier=Modifier.fillMaxSize())
+   }
+   Column(Modifier.padding(horizontal=10.dp)) {
     Text(selected?.let { "%.5f, %.5f".format(it.latitude,it.longitude) } ?: "Tap map to select")
     Text(status)
     OutlinedButton(onClick={loadDesert()},enabled=ready && !busy) { Text("Load desert tracks & wadis") }
-    Text("Brown: tracks • Cyan: wadis • Green: terrain",style=MaterialTheme.typography.bodySmall)
+    Text(if(sample) "© OpenStreetMap · ODbL · أزرق مجرى مائي · متقطع مدق" else "Brown: tracks • Cyan: wadis • Green: terrain",style=MaterialTheme.typography.bodySmall)
     Text("Waypoints: "+points.size+" • "+if(routed) "Road route" else "Manual sketch")
     Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-     OutlinedButton(onClick={calculate()},enabled=points.size in 2..20 && !busy) { Text("Road route") }
+     OutlinedButton(onClick={calculate()},enabled=!sample && points.size in 2..20 && !busy) { Text("Road route") }
      OutlinedButton(onClick={points=emptyList();route=emptyList();selected=null;active=null;routed=false;save();map?.clear();status="Select start"},enabled=!busy) { Text("Clear") }
     }
-    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-     Button(onClick={download()},enabled=ready && route.size>=2 && !busy) { Text("Download / resume") }
+    if(!sample) Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+     Button(onClick={download()},enabled=!sample && ready && route.size>=2 && !busy) { Text("Download / resume") }
      OutlinedButton(onClick={active?.setDownloadState(OfflineRegion.STATE_INACTIVE);busy=false;status="Paused"},enabled=busy && active!=null) { Text("Pause") }
     }
    }
   } } } }
+ }
+ private var sample by mutableStateOf(false)
+ private fun switchMap(local:Boolean) {
+  val m=map ?: return
+  ready=false
+  sample=local
+  getSharedPreferences("trip",MODE_PRIVATE).edit().putBoolean("sample",local).apply()
+  if(local) {
+   move(LatLng(25.27,46.63))
+   val json="""{"version":8,"sources":{},"layers":[{"id":"sand","type":"background","paint":{"background-color":"#FCF2DB"}}]}"""
+   m.setStyle(Style.Builder().fromJson(json)) { style ->
+    val data=java.util.zip.GZIPInputStream(assets.open("thumamah.geojson.bin")).bufferedReader().use { it.readText() }
+    style.addSource(GeoJsonSource("sample", FeatureCollection.fromJson(data)))
+    fun draw(kind:String,color:String,width:Float,dashed:Boolean=false) {
+     val layer=LineLayer("sample-$kind","sample").withFilter(eq(get("kind"),literal(kind)))
+      .withProperties(lineColor(color),lineWidth(width))
+     if(dashed) layer.setProperties(lineDasharray(arrayOf(3f,2f)))
+     style.addLayer(layer)
+    }
+    draw("wadi","#479EB2",1.5f)
+    draw("road","#AE8868",3f)
+    draw("track","#915228",2f,true)
+    ready=true
+    selected?.let { mark(it) }
+    refreshLabels()
+    status="الثمامة فقط · بيانات تجريبية غير مخصصة للملاحة"
+   }
+  } else {
+   m.setStyle(styleUrl) { ready=true; restoreDesert(); selected?.let { mark(it) }; refreshLabels() }
+   status="Online basemap or saved region"
+  }
  }
  private fun restoreDesert(){
   val file=java.io.File(filesDir,"desert.geojson")
