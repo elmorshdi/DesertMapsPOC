@@ -32,6 +32,48 @@ class MainActivity : ComponentActivity() {
  private lateinit var view: MapView
  private var map: MapLibreMap? = null
  private var ready by mutableStateOf(false)
+ private data class Hit(val name:String,val point:LatLng)
+ private var query by mutableStateOf("")
+ private var hits by mutableStateOf<List<Hit>>(emptyList())
+ private var searching by mutableStateOf(false)
+ private fun search(online:Boolean){
+  val q=query.trim();if(q.isEmpty())return
+  searching=true;hits=emptyList()
+  thread {
+   val found=mutableListOf<Hit>()
+   var failure=false
+   try {
+    val parts=q.split(",").map {it.trim().toDoubleOrNull()}
+    if(parts.size==2 && parts[0]!=null && parts[1]!=null && parts[0]!! in -90.0..90.0 && parts[1]!! in -180.0..180.0) found.add(Hit(q,LatLng(parts[0]!!,parts[1]!!)))
+    val file=java.io.File(filesDir,"desert.geojson")
+    if(file.exists()){
+     val a=JSONObject(file.readText()).getJSONArray("features")
+     for(i in 0 until a.length()){
+      val f=a.getJSONObject(i);val name=f.getJSONObject("properties").optString("name")
+      if(name.isBlank() || !name.contains(q,true))continue
+      val g=f.getJSONObject("geometry");val c=g.getJSONArray("coordinates")
+      val p=if(g.getString("type")=="Point") c else c.getJSONArray(c.length()/2)
+      found.add(Hit(name,LatLng(p.getDouble(1),p.getDouble(0))))
+     }
+    }
+    if(online && found.none {it.name==q && q.contains(",")}){
+     val encoded=java.net.URLEncoder.encode(q,"UTF-8")
+     val c=URL("https://photon.komoot.io/api/?q=$encoded&limit=15&bbox=34,16,56,33").openConnection() as java.net.HttpURLConnection
+     c.connectTimeout=10000;c.readTimeout=15000;c.setRequestProperty("User-Agent","DesertMapsPOC/1.0")
+     val a=try {JSONObject(c.inputStream.bufferedReader().use {it.readText()}).getJSONArray("features")} finally {c.disconnect()}
+     for(i in 0 until a.length()){
+      val f=a.getJSONObject(i);val props=f.getJSONObject("properties");val p=f.getJSONObject("geometry").getJSONArray("coordinates")
+      if(props.optString("countrycode").equals("SA",true))found.add(Hit(props.optString("name",q),LatLng(p.getDouble(1),p.getDouble(0))))
+     }
+    }
+   }catch(e:Exception){failure=true}
+   runOnUiThread {hits=found.distinctBy {it.name to it.point}.take(15);searching=false;status=if(failure) "Search limited to saved results" else if(hits.isEmpty()) "No matching places" else "Select a place"}
+  }
+ }
+ private fun selectHit(hit:Hit){
+  if(busy)return
+  selected=hit.point;points=points+hit.point;route=points;routed=false;active=null;save();mark(hit.point);move(hit.point);hits=emptyList();status="Added "+hit.name
+ }
  private var selected by mutableStateOf<LatLng?>(null)
  private var points by mutableStateOf<List<LatLng>>(emptyList())
  private var route by mutableStateOf<List<LatLng>>(emptyList())
@@ -60,6 +102,16 @@ class MainActivity : ComponentActivity() {
    Row(Modifier.padding(12.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
     OutlinedButton(onClick={move(LatLng(26.36,43.98))}) { Text("Qassim") }
     OutlinedButton(onClick={move(LatLng(25.27,46.63))}) { Text("Thumamah") }
+   }
+   Row(Modifier.padding(horizontal=8.dp),horizontalArrangement=Arrangement.spacedBy(4.dp)){
+    OutlinedTextField(value=query,onValueChange={query=it},modifier=Modifier.weight(1f),singleLine=true,label={Text("بحث / Search")})
+    TextButton(onClick={search(true)},enabled=!searching && !busy){Text("Online")}
+    TextButton(onClick={search(false)},enabled=!searching && !busy){Text("Offline")}
+   }
+   if(hits.isNotEmpty()) {
+    androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max=144.dp)){
+     items(hits.size){i-> TextButton(onClick={selectHit(hits[i])},enabled=!busy){Text(hits[i].name)}}
+    }
    }
    AndroidView(factory={view},modifier=Modifier.weight(1f).fillMaxWidth())
    Column(Modifier.padding(16.dp)) {
