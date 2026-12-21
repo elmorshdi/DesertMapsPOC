@@ -19,6 +19,13 @@ import org.json.JSONObject
 import kotlin.concurrent.thread
 import java.net.URL
 import org.maplibre.android.offline.*
+import org.maplibre.android.style.sources.GeoJsonSource
+import org.maplibre.android.style.layers.LineLayer
+import org.maplibre.android.style.layers.CircleLayer
+import org.maplibre.android.style.layers.SymbolLayer
+import org.maplibre.android.style.layers.PropertyFactory.*
+import org.maplibre.android.style.expressions.Expression.*
+import org.maplibre.geojson.FeatureCollection
 
 class MainActivity : ComponentActivity() {
  private val styleUrl = "https://tiles.openfreemap.org/styles/liberty"
@@ -43,7 +50,7 @@ class MainActivity : ComponentActivity() {
   view=MapView(this).apply { onCreate(savedInstanceState) }
   view.getMapAsync { m ->
    map=m; move(selected ?: LatLng(26.36,43.98))
-   m.setStyle(styleUrl) { ready=true; selected?.let { mark(it) } }
+   m.setStyle(styleUrl) { ready=true; restoreDesert(); selected?.let { mark(it) } }
    m.addOnMapClickListener { p ->
     if(!busy) { selected=p; active=null; points=points+p;route=points;routed=false;save();mark(p);status="Manual sketch — not a verified road" }; true
    }
@@ -58,6 +65,8 @@ class MainActivity : ComponentActivity() {
    Column(Modifier.padding(16.dp)) {
     Text(selected?.let { "%.5f, %.5f".format(it.latitude,it.longitude) } ?: "Tap map to select")
     Text(status)
+    OutlinedButton(onClick={loadDesert()},enabled=ready && !busy) { Text("Load desert tracks & wadis") }
+    Text("Brown: tracks • Cyan: wadis • Green: terrain",style=MaterialTheme.typography.bodySmall)
     Text("Waypoints: "+points.size+" • "+if(routed) "Road route" else "Manual sketch")
     Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
      OutlinedButton(onClick={calculate()},enabled=points.size in 2..20 && !busy) { Text("Road route") }
@@ -69,6 +78,37 @@ class MainActivity : ComponentActivity() {
     }
    }
   } } } }
+ }
+ private fun restoreDesert(){
+  val file=java.io.File(filesDir,"desert.geojson")
+  if(file.exists()) try { showDesert(file.readText()) } catch(e:Exception){status="Desert cache could not be restored"}
+ }
+ private fun showDesert(raw:String){
+  val style=map?.style ?: return
+  val collection=FeatureCollection.fromJson(raw)
+  val existing=style.getSourceAs<GeoJsonSource>("desert-data")
+  if(existing!=null){existing.setGeoJson(collection);return}
+  style.addSource(GeoJsonSource("desert-data",collection))
+  style.addLayer(LineLayer("desert-tracks","desert-data").withFilter(eq(get("kind"),literal("track"))).withProperties(lineColor("#9B632C"),lineWidth(2.5f),lineDasharray(arrayOf(2f,1f))))
+  style.addLayer(LineLayer("desert-wadis","desert-data").withFilter(eq(get("kind"),literal("wadi"))).withProperties(lineColor("#0097A7"),lineWidth(2.5f)))
+  style.addLayer(LineLayer("desert-terrain-lines","desert-data").withFilter(eq(get("kind"),literal("terrain"))).withProperties(lineColor("#557A36"),lineWidth(2f)))
+  style.addLayer(CircleLayer("desert-points","desert-data").withProperties(circleColor("#557A36"),circleRadius(4f)))
+  style.addLayer(SymbolLayer("desert-labels","desert-data").withProperties(textField(get("name")),textSize(12f),textColor("#49351F"),textHaloColor("#FFFFFF"),textHaloWidth(1f)))
+ }
+ private fun loadDesert(){
+  val center=map?.cameraPosition?.target ?: return
+  val area=if(route.size>=2) route else listOf(center)
+  val s=area.minOf {it.latitude}-.025;val n=area.maxOf {it.latitude}+.025
+  val w=area.minOf {it.longitude}-.025;val e=area.maxOf {it.longitude}+.025
+  busy=true;status="Fetching OSM desert features"
+  thread {
+   try {
+    val raw=DesertFeatures.fetch(s,w,n,e)
+    java.io.File(filesDir,"desert.geojson").writeText(raw)
+    val count=JSONObject(raw).getJSONArray("features").length()
+    runOnUiThread {try {showDesert(raw);status="Saved $count desert features locally"} catch(e:Exception){status="Display error: "+e.message};busy=false}
+   } catch(e:Exception){runOnUiThread {status="Desert data unavailable: "+e.message;busy=false}}
+  }
  }
  private fun move(p:LatLng) { map?.cameraPosition=CameraPosition.Builder().target(p).zoom(11.0).build() }
  private fun mark(p:LatLng) { map?.clear();points.forEachIndexed { i,v -> map?.addMarker(MarkerOptions().position(v).title(if(i==0) "Start" else "Waypoint "+i)) };if(route.size>=2) map?.addPolyline(PolylineOptions().addAll(route).color(if(routed) android.graphics.Color.BLUE else android.graphics.Color.RED).width(5f)) }
@@ -94,7 +134,7 @@ class MainActivity : ComponentActivity() {
   val west=route.minOf {it.longitude}-.025;val east=route.maxOf {it.longitude}+.025
   if(north-south>1.0 || east-west>1.0){busy=false;status="Route too large for POC; choose a shorter segment";return}
   val bounds=LatLngBounds.Builder().include(LatLng(south,west)).include(LatLng(north,east)).build()
-  val def=OfflineTilePyramidRegionDefinition(styleUrl,bounds,9.0,14.0,resources.displayMetrics.density)
+  val def=OfflineTilePyramidRegionDefinition(styleUrl,bounds,9.0,15.0,resources.displayMetrics.density)
   OfflineManager.getInstance(this).createOfflineRegion(def,"desert-poc".toByteArray(),object:OfflineManager.CreateOfflineRegionCallback {
    override fun onCreate(region:OfflineRegion) {
     active=region
