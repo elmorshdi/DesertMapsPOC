@@ -1,209 +1,354 @@
 package com.demo.desertmaps
+
 import android.os.Bundle
+import android.graphics.RectF
+import android.net.Uri
+import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.input.*
+import androidx.compose.ui.unit.*
 import androidx.compose.ui.viewinterop.AndroidView
-import org.maplibre.android.MapLibre
-import org.maplibre.android.maps.*
-import org.maplibre.android.geometry.*
-import org.maplibre.android.camera.CameraPosition
-import org.maplibre.android.annotations.MarkerOptions
-import org.maplibre.android.annotations.PolylineOptions
-import org.json.JSONArray
+import kotlinx.coroutines.*
 import org.json.JSONObject
-import kotlin.concurrent.thread
-import java.net.URL
-import org.maplibre.android.offline.*
+import org.maplibre.android.MapLibre
+import org.maplibre.android.camera.CameraUpdateFactory
+import org.maplibre.android.geometry.*
+import org.maplibre.android.maps.*
+import org.maplibre.android.module.http.HttpRequestUtil
 import org.maplibre.android.style.sources.GeoJsonSource
-import org.maplibre.android.style.layers.LineLayer
-import org.maplibre.android.style.layers.CircleLayer
-import org.maplibre.android.style.layers.SymbolLayer
-import org.maplibre.android.style.layers.PropertyFactory.*
-import org.maplibre.android.style.expressions.Expression.*
-import org.maplibre.geojson.FeatureCollection
+import org.maplibre.geojson.LineString
+import java.io.File
 
-class MainActivity : ComponentActivity() {
- private val styleUrl = "https://tiles.openfreemap.org/styles/liberty"
- private lateinit var view: MapView
- private var map: MapLibreMap? = null
- private var ready by mutableStateOf(false)
- private data class Hit(val name:String,val point:LatLng)
- private var query by mutableStateOf("")
- private var hits by mutableStateOf<List<Hit>>(emptyList())
- private var searching by mutableStateOf(false)
- private fun search(online:Boolean){
-  val q=query.trim();if(q.isEmpty())return
-  searching=true;hits=emptyList()
-  thread {
-   val found=mutableListOf<Hit>()
-   var failure=false
-   try {
-    val parts=q.split(",").map {it.trim().toDoubleOrNull()}
-    if(parts.size==2 && parts[0]!=null && parts[1]!=null && parts[0]!! in -90.0..90.0 && parts[1]!! in -180.0..180.0) found.add(Hit(q,LatLng(parts[0]!!,parts[1]!!)))
-    val file=java.io.File(filesDir,"desert.geojson")
-    if(file.exists()){
-     val a=JSONObject(file.readText()).getJSONArray("features")
-     for(i in 0 until a.length()){
-      val f=a.getJSONObject(i);val name=f.getJSONObject("properties").optString("name")
-      if(name.isBlank() || !name.contains(q,true))continue
-      val g=f.getJSONObject("geometry");val c=g.getJSONArray("coordinates")
-      val p=if(g.getString("type")=="Point") c else c.getJSONArray(c.length()/2)
-      found.add(Hit(name,LatLng(p.getDouble(1),p.getDouble(0))))
-     }
+private fun BoxArea.nativeBounds()=LatLngBounds.from(north,east,south,west)
+private fun Place.pos()=LatLng(lat,lng)
+
+class MainActivity:ComponentActivity() {
+    private val scope=MainScope()
+    private val api by lazy { sharedApi ?: Data(cacheDir).also { sharedApi=it } }
+    companion object { private var sharedApi: Data?=null }
+    private val dir by lazy { File(filesDir,"dashboard") }
+    private lateinit var view:MapView
+    private lateinit var map:MapLibreMap
+    private var config=Settings()
+    private var configJob:Job?=null
+    private var namesJob:Job?=null
+    private var queryJob:Job?=null
+    private var snapPending=false
+    private var submitPending=false
+    private var pin:Place?=null
+    private var query by mutableStateOf("")
+    private var rows by mutableStateOf(emptyList<Place>())
+    private var loading by mutableStateOf(false)
+    private var ready by mutableStateOf(false)
+    private var setup by mutableStateOf(false)
+    private var copying by mutableStateOf(false)
+    private var status by mutableStateOf("تجهيز الخريطة")
+    private var source by mutableStateOf("")
+    private var searchInfo by mutableStateOf("")
+    private var key by mutableStateOf("")
+    private var pickType=""
+    private var failedSearch=false
+
+    private val picker=registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if(uri!=null) install(uri,pickType)
     }
-    if(online && found.none {it.name==q && q.contains(",")}){
-     val encoded=java.net.URLEncoder.encode(q,"UTF-8")
-     val c=URL("https://photon.komoot.io/api/?q=$encoded&limit=15&bbox=34,16,56,33").openConnection() as java.net.HttpURLConnection
-     c.connectTimeout=10000;c.readTimeout=15000;c.setRequestProperty("User-Agent","DesertMapsPOC/1.0")
-     val a=try {JSONObject(c.inputStream.bufferedReader().use {it.readText()}).getJSONArray("features")} finally {c.disconnect()}
-     for(i in 0 until a.length()){
-      val f=a.getJSONObject(i);val props=f.getJSONObject("properties");val p=f.getJSONObject("geometry").getJSONArray("coordinates")
-      if(props.optString("countrycode").equals("SA",true))found.add(Hit(props.optString("name",q),LatLng(p.getDouble(1),p.getDouble(0))))
-     }
+    private fun install(uri:Uri,kind:String) {
+        copying=true
+        status="جارٍ تجهيز الملف"
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    requireNotNull(contentResolver.openInputStream(uri)).use { input ->
+                        if(kind=="assets") unpack(input,dir)
+                        else installArchive(input,File(filesDir,"$kind.pmtiles"),kind=="saudi-arabia") { bytes ->
+                            ensureActive()
+                            runOnUiThread { status="تم نسخ ${bytes/1048576} ميجابايت" }
+                        }
+                    }
+                }
+                setup=false
+                reload()
+            } catch(e:Exception) { status="تحقّق من نوع الملف والمساحة المتاحة" }
+            finally { copying=false }
+        }
     }
-   }catch(e:Exception){failure=true}
-   runOnUiThread {hits=found.distinctBy {it.name to it.point}.take(15);searching=false;status=if(failure) "Search limited to saved results" else if(hits.isEmpty()) "No matching places" else "Select a place"}
-  }
- }
- private fun selectHit(hit:Hit){
-  if(busy)return
-  selected=hit.point;points=points+hit.point;route=points;routed=false;active=null;save();mark(hit.point);move(hit.point);hits=emptyList();status="Added "+hit.name
- }
- private var selected by mutableStateOf<LatLng?>(null)
- private var points by mutableStateOf<List<LatLng>>(emptyList())
- private var route by mutableStateOf<List<LatLng>>(emptyList())
- private var routed by mutableStateOf(false)
- private fun decode(a:JSONArray):List<LatLng> = (0 until a.length()).map { val v=a.getJSONArray(it); LatLng(v.getDouble(1),v.getDouble(0)) }
- private fun encode(p:List<LatLng>)=JSONArray().apply { p.forEach { put(JSONArray().put(it.longitude).put(it.latitude)) } }
- private fun save(){getSharedPreferences("trip",MODE_PRIVATE).edit().putString("points",encode(points).toString()).putString("route",encode(route).toString()).putBoolean("routed",routed).apply() }
- private var status by mutableStateOf("Select a destination")
- private var active: OfflineRegion? = null
- private var busy by mutableStateOf(false)
- override fun onCreate(savedInstanceState: Bundle?) {
-  super.onCreate(savedInstanceState)
-  MapLibre.getInstance(this)
-  val prefs = getSharedPreferences("trip", MODE_PRIVATE)
-  points=decode(JSONArray(prefs.getString("points","[]") ?: "[]")); route=decode(JSONArray(prefs.getString("route","[]") ?: "[]")); routed=prefs.getBoolean("routed",false);selected=points.lastOrNull()
-  view=MapView(this).apply { onCreate(savedInstanceState) }
-  view.getMapAsync { m ->
-   map=m; move(selected ?: LatLng(26.36,43.98))
-   m.setStyle(styleUrl) { ready=true; restoreDesert(); selected?.let { mark(it) } }
-   m.addOnMapClickListener { p ->
-    if(!busy) { selected=p; active=null; points=points+p;route=points;routed=false;save();mark(p);status="Manual sketch — not a verified road" }; true
-   }
-  }
-  setContent { MaterialTheme { Surface { Column(Modifier.fillMaxSize().systemBarsPadding()) {
-   Text("Desert Maps • POC",style=MaterialTheme.typography.headlineSmall,modifier=Modifier.padding(16.dp))
-   Row(Modifier.padding(12.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-    OutlinedButton(onClick={move(LatLng(26.36,43.98))}) { Text("Qassim") }
-    OutlinedButton(onClick={move(LatLng(25.27,46.63))}) { Text("Thumamah") }
-   }
-   Row(Modifier.padding(horizontal=8.dp),horizontalArrangement=Arrangement.spacedBy(4.dp)){
-    OutlinedTextField(value=query,onValueChange={query=it},modifier=Modifier.weight(1f),singleLine=true,label={Text("بحث / Search")})
-    TextButton(onClick={search(true)},enabled=!searching && !busy){Text("Online")}
-    TextButton(onClick={search(false)},enabled=!searching && !busy){Text("Offline")}
-   }
-   if(hits.isNotEmpty()) {
-    androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max=144.dp)){
-     items(hits.size){i-> TextButton(onClick={selectHit(hits[i])},enabled=!busy){Text(hits[i].name)}}
+    private fun local(name:String)=File(filesDir,"$name.pmtiles").takeIf { it.isFile }?.let { "file://"+it.absolutePath }
+
+    override fun onCreate(state:Bundle?) {
+        super.onCreate(state)
+        pickType=state?.getString("pick") ?: ""
+        MapLibre.getInstance(this)
+        HttpRequestUtil.setOkHttpClient(api.client)
+        view=MapView(this)
+        view.onCreate(state)
+        view.addOnDidFailLoadingMapListener { status="تعذر عرض الستايل. راجع ملفات الخريطة" }
+        view.getMapAsync { m ->
+            map=m
+            m.addOnCameraMoveStartedListener { reason ->
+                namesJob?.cancel()
+                if(reason==1) snapPending=false
+            }
+            m.addOnCameraIdleListener { refresh() }
+            reload()
+        }
+        setContent { MaterialTheme(colorScheme=lightColorScheme(primary=Color(0xff80431d),surface=Color(0xfffff9ed))) {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) { Screen() }
+        } }
     }
-   }
-   AndroidView(factory={view},modifier=Modifier.weight(1f).fillMaxWidth())
-   Column(Modifier.padding(16.dp)) {
-    Text(selected?.let { "%.5f, %.5f".format(it.latitude,it.longitude) } ?: "Tap map to select")
-    Text(status)
-    OutlinedButton(onClick={loadDesert()},enabled=ready && !busy) { Text("Load desert tracks & wadis") }
-    Text("Brown: tracks • Cyan: wadis • Green: terrain",style=MaterialTheme.typography.bodySmall)
-    Text("Waypoints: "+points.size+" • "+if(routed) "Road route" else "Manual sketch")
-    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-     OutlinedButton(onClick={calculate()},enabled=points.size in 2..20 && !busy) { Text("Road route") }
-     OutlinedButton(onClick={points=emptyList();route=emptyList();selected=null;active=null;routed=false;save();map?.clear();status="Select start"},enabled=!busy) { Text("Clear") }
+
+    private fun reload() {
+        if(!::map.isInitialized) return
+        configJob?.cancel()
+        namesJob?.cancel()
+        queryJob?.cancel()
+        pin=null
+        query=""
+        rows=emptyList()
+        searchInfo=""
+        loading=false
+        ready=false
+        source=""
+        status="تحميل إعدادات الخريطة"
+        configJob=scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    if(!dir.isDirectory && assets.list("")?.contains("dashboard.zip")==true)
+                        unpack(assets.open("dashboard.zip"),dir)
+                }
+                if(!dir.isDirectory) {
+                    setup=true
+                    status="اختر ملف ZIP الخاص بالداشبورد"
+                    return@launch
+                }
+                var warning=if(api.key.isEmpty()) "أدخل مفتاح API لتفعيل البحث" else ""
+                config=if(api.key.isEmpty()) Settings() else try { api.config() }
+                    catch(e:Exception) { ensureActive();warning="تعذر تحميل الإعدادات · "+errorText(e);Settings() }
+                val c=config
+                val tiles=local("saudi-arabia") ?: c.data.link("tiles_url")
+                val terrain=local("saudi-terrain") ?: c.data.link("terrain_url")
+                val remote=c.data.link("outline_url")?.let { url ->
+                    try { api.get(url) } catch(e:Exception) { ensureActive();null }
+                }
+                val json=withContext(Dispatchers.Default) {
+                    dashboardStyle(dir,c,tiles,terrain,remote ?: JSONObject(File(dir,"saudi-outline.geojson").readText()))
+                }
+                source=when {
+                    tiles==null -> "حدود فقط · اختر بلاط السعودية من الإعدادات"
+                    tiles.startsWith("file:") -> "بلاط محلي"
+                    else -> "بلاط عبر الشبكة"
+                }
+                map.setMinZoomPreference(c.min)
+                map.setMaxZoomPreference(c.max)
+                map.setLatLngBoundsForCameraTarget(c.bounds.nativeBounds())
+                map.moveCamera(CameraUpdateFactory.newLatLngZoom(LatLng(c.center.optDouble("lat",24.0),
+                    c.center.optDouble("lng",45.0)),c.start))
+                val job=coroutineContext[Job]
+                map.setStyle(Style.Builder().fromJson(json)) {
+                    if(job===configJob && !isDestroyed) {
+                        it.transition=org.maplibre.android.style.layers.TransitionOptions(0,0,false)
+                        ready=true
+                        status=warning.ifEmpty { "اختر مكانًا أو ابحث بالاسم" }
+                        refresh()
+                    }
+                }
+            } catch(e:Exception) { ensureActive();status="تعذر تجهيز الخريطة · راجع ملف ZIP والإعدادات" }
+        }
     }
-    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-     Button(onClick={download()},enabled=ready && route.size>=2 && !busy) { Text("Download / resume") }
-     OutlinedButton(onClick={active?.setDownloadState(OfflineRegion.STATE_INACTIVE);busy=false;status="Paused"},enabled=busy && active!=null) { Text("Pause") }
+
+    private fun errorText(e:Exception)=e.message?.takeIf { it.matches(Regex("HTTP [0-9]{3}")) } ?: "تحقق من الاتصال"
+    private fun update(id:String,data:String) {
+        if(ready) map.style?.getSourceAs<GeoJsonSource>(id)?.setGeoJson(data)
     }
-   }
-  } } } }
- }
- private fun restoreDesert(){
-  val file=java.io.File(filesDir,"desert.geojson")
-  if(file.exists()) try { showDesert(file.readText()) } catch(e:Exception){status="Desert cache could not be restored"}
- }
- private fun showDesert(raw:String){
-  val style=map?.style ?: return
-  val collection=FeatureCollection.fromJson(raw)
-  val existing=style.getSourceAs<GeoJsonSource>("desert-data")
-  if(existing!=null){existing.setGeoJson(collection);return}
-  style.addSource(GeoJsonSource("desert-data",collection))
-  style.addLayer(LineLayer("desert-tracks","desert-data").withFilter(eq(get("kind"),literal("track"))).withProperties(lineColor("#9B632C"),lineWidth(2.5f),lineDasharray(arrayOf(2f,1f))))
-  style.addLayer(LineLayer("desert-wadis","desert-data").withFilter(eq(get("kind"),literal("wadi"))).withProperties(lineColor("#0097A7"),lineWidth(2.5f)))
-  style.addLayer(LineLayer("desert-terrain-lines","desert-data").withFilter(eq(get("kind"),literal("terrain"))).withProperties(lineColor("#557A36"),lineWidth(2f)))
-  style.addLayer(CircleLayer("desert-points","desert-data").withProperties(circleColor("#557A36"),circleRadius(4f)))
-  style.addLayer(SymbolLayer("desert-labels","desert-data").withProperties(textField(get("name")),textSize(12f),textColor("#49351F"),textHaloColor("#FFFFFF"),textHaloWidth(1f)))
- }
- private fun loadDesert(){
-  val center=map?.cameraPosition?.target ?: return
-  val area=if(route.size>=2) route else listOf(center)
-  val s=area.minOf {it.latitude}-.025;val n=area.maxOf {it.latitude}+.025
-  val w=area.minOf {it.longitude}-.025;val e=area.maxOf {it.longitude}+.025
-  busy=true;status="Fetching OSM desert features"
-  thread {
-   try {
-    val raw=DesertFeatures.fetch(s,w,n,e)
-    java.io.File(filesDir,"desert.geojson").writeText(raw)
-    val count=JSONObject(raw).getJSONArray("features").length()
-    runOnUiThread {try {showDesert(raw);status="Saved $count desert features locally"} catch(e:Exception){status="Display error: "+e.message};busy=false}
-   } catch(e:Exception){runOnUiThread {status="Desert data unavailable: "+e.message;busy=false}}
-  }
- }
- private fun move(p:LatLng) { map?.cameraPosition=CameraPosition.Builder().target(p).zoom(11.0).build() }
- private fun mark(p:LatLng) { map?.clear();points.forEachIndexed { i,v -> map?.addMarker(MarkerOptions().position(v).title(if(i==0) "Start" else "Waypoint "+i)) };if(route.size>=2) map?.addPolyline(PolylineOptions().addAll(route).color(if(routed) android.graphics.Color.BLUE else android.graphics.Color.RED).width(5f)) }
- private fun calculate(){
-  busy=true;status="Requesting online road route"
-  val coords=points.joinToString(";") { "${it.longitude},${it.latitude}" }
-  thread {
-   try {
-    val c=URL("https://routing.openstreetmap.de/routed-car/route/v1/driving/$coords?overview=full&geometries=geojson").openConnection() as java.net.HttpURLConnection
-    c.connectTimeout=15000;c.readTimeout=20000;c.setRequestProperty("User-Agent","DesertMapsPOC/1.0")
-    val json=try {JSONObject(c.inputStream.bufferedReader().use {it.readText()})} finally {c.disconnect()}
-    val result=json.getJSONArray("routes").getJSONObject(0)
-    val geometry=decode(result.getJSONObject("geometry").getJSONArray("coordinates"))
-    runOnUiThread {route=geometry;routed=true;active=null;save();selected?.let {mark(it)};status="Road route: %.1f km (verify desert access)".format(result.getDouble("distance")/1000);busy=false}
-   } catch(e:Exception){runOnUiThread {status="No road route available. Manual sketch only.";busy=false}}
-  }
- }
- private fun download() {
-  if(route.size<2) return
-  if(active!=null) {busy=true;active?.setDownloadState(OfflineRegion.STATE_ACTIVE);return}
-  busy=true;status="Preparing region"
-  val south=route.minOf {it.latitude}-.025;val north=route.maxOf {it.latitude}+.025
-  val west=route.minOf {it.longitude}-.025;val east=route.maxOf {it.longitude}+.025
-  if(north-south>1.0 || east-west>1.0){busy=false;status="Route too large for POC; choose a shorter segment";return}
-  val bounds=LatLngBounds.Builder().include(LatLng(south,west)).include(LatLng(north,east)).build()
-  val def=OfflineTilePyramidRegionDefinition(styleUrl,bounds,9.0,15.0,resources.displayMetrics.density)
-  OfflineManager.getInstance(this).createOfflineRegion(def,"desert-poc".toByteArray(),object:OfflineManager.CreateOfflineRegionCallback {
-   override fun onCreate(region:OfflineRegion) {
-    active=region
-    region.setObserver(object:OfflineRegion.OfflineRegionObserver {
-     override fun onStatusChanged(s:OfflineRegionStatus) {runOnUiThread {status=if(s.isComplete) "Complete — test airplane mode" else "Resources: "+s.completedResourceCount+"/"+s.requiredResourceCount;if(s.isComplete) busy=false}}
-     override fun onError(e:OfflineRegionError) {runOnUiThread {status=e.message ?: "Download error";busy=false}}
-     override fun mapboxTileCountLimitExceeded(limit:Long) {region.setDownloadState(OfflineRegion.STATE_INACTIVE);runOnUiThread {status="Tile limit reached";busy=false}}
-    });region.setDownloadState(OfflineRegion.STATE_ACTIVE)
-   }
-   override fun onError(error:String) {runOnUiThread {status=error;busy=false}}
-  })
- }
- override fun onStart(){super.onStart();view.onStart()}
- override fun onResume(){super.onResume();view.onResume()}
- override fun onPause(){view.onPause();super.onPause()}
- override fun onStop(){view.onStop();super.onStop()}
- override fun onDestroy(){view.onDestroy();super.onDestroy()}
- override fun onLowMemory(){super.onLowMemory();view.onLowMemory()}
- override fun onSaveInstanceState(outState:Bundle){super.onSaveInstanceState(outState);view.onSaveInstanceState(outState)}
+    private fun refresh() {
+        namesJob?.cancel()
+        if(!ready) return
+        val z=map.cameraPosition.zoom
+        if(z<config.threshold || api.key.isEmpty()) {
+            update("names",features(emptyList(),config))
+            if(z<config.threshold && status.startsWith("أسماء المنطقة")) status="قرّب الخريطة لعرض الأسماء"
+            return
+        }
+        val v=map.projection.visibleRegion.latLngBounds
+        val b=BoxArea(v.longitudeWest,v.latitudeSouth,v.longitudeEast,v.latitudeNorth).padded(config.bounds)
+        if(!b.valid()) return
+        namesJob=scope.launch {
+            delay(220)
+            try {
+                val all=withContext(Dispatchers.Default) { api.names(b,z,config) }
+                val p=pin
+                if(p!=null && snapPending) {
+                    snapPending=false
+                    val nearest=all.filter { it.key==p.key }.minByOrNull { it.distance(p) }
+                    if(nearest!=null && nearest.distance(p)>config.snap) {
+                        pin=nearest
+                        update("pin",features(listOf(nearest),config))
+                        map.moveCamera(CameraUpdateFactory.newLatLng(nearest.pos()))
+                        refresh()
+                        return@launch
+                    }
+                }
+                val data=withContext(Dispatchers.Default) { features(uniquePois(all,p),config) }
+                update("names",data)
+                status=pin?.name ?: "أسماء المنطقة · "+all.size
+            } catch(e:Exception) { ensureActive();status="تعذر تحميل الأسماء · "+errorText(e) }
+        }
+    }
+    private fun roads(q:String):List<Place> {
+        if(!roadQuery(q)) return emptyList()
+        val wanted=norm(q).substringAfter(' ',"")
+        val rect=RectF(0f,0f,view.width.toFloat(),view.height.toFloat())
+        return map.queryRenderedFeatures(rect,"roads_labels_minor","roads_labels_major").mapNotNull { f ->
+            val name=listOf("name:ar","name").firstNotNullOfOrNull { field ->
+                if(f.hasNonNullValueForProperty(field)) f.getStringProperty(field) else null
+            } ?: return@mapNotNull null
+            if(!norm(name).contains(wanted)) return@mapNotNull null
+            val line=(f.geometry() as? LineString)?.coordinates() ?: return@mapNotNull null
+            val pt=line.getOrNull(line.size/2) ?: return@mapNotNull null
+            if(!config.bounds.contains(pt.latitude(),pt.longitude())) return@mapNotNull null
+            Place(name,"road",pt.latitude(),pt.longitude(),"طريق")
+        }
+    }
+    private fun edit(value:String) {
+        queryJob?.cancel()
+        submitPending=false
+        loading=false
+        failedSearch=false
+        query=value.take(120)
+        rows=emptyList()
+        searchInfo=""
+        val q=query.trim()
+        if(q.length<2) return
+        if(api.key.isBlank()) { searchInfo="أدخل مفتاح API من الإعدادات";return }
+        loading=true
+        queryJob=scope.launch {
+            delay(320)
+            try {
+                val server=api.search(q,config.bounds)
+                ensureActive()
+                rows=suggestions(q,server+roads(q))
+                if(rows.isEmpty()) searchInfo="لا توجد نتائج"
+                if(submitPending) submitResult()
+            } catch(e:Exception) { ensureActive();failedSearch=true;searchInfo="تعذر البحث · "+errorText(e) }
+            finally { if(isActive) loading=false }
+        }
+    }
+    private fun submit() {
+        if(query.trim().length<2) { searchInfo="اكتب حرفين على الأقل";return }
+        if(api.key.isEmpty()) { setup=true;return }
+        if(loading) submitPending=true
+        else if(rows.isNotEmpty()) submitResult()
+        else if(failedSearch) { edit(query);submitPending=true }
+        else if(pin?.name==query) pin?.let { select(it) }
+    }
+    private fun submitResult() {
+        val p=choose(query,rows)
+        if(p==null) { rows=emptyList();searchInfo="لا توجد نتيجة مطابقة";return }
+        select(p)
+    }
+    private fun select(p:Place) {
+        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(view.windowToken,0)
+        rows=emptyList()
+        query=p.name
+        searchInfo=""
+        status=p.name
+        pin=p
+        snapPending=p.kind!="road"
+        update("names",features(emptyList(),config))
+        update("pin",features(listOf(p),config))
+        val fit=if(p.kind=="road") p.area?.let {
+            map.getCameraForLatLngBounds(it.nativeBounds(),IntArray(4) { (32*resources.displayMetrics.density).toInt() })
+        } else null
+        map.moveCamera(CameraUpdateFactory.newLatLngZoom(fit?.target ?: p.pos(),
+            fit?.zoom?.coerceIn(config.min,minOf(15.0,config.max)) ?: config.zoom(p.kind)))
+        refresh()
+    }
+
+    @Composable private fun Screen() {
+        Surface(Modifier.fillMaxSize()) {
+            Column(Modifier.systemBarsPadding().imePadding()) {
+                Row(Modifier.fillMaxWidth().padding(horizontal=14.dp),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
+                    Text("خريطة الصحراء",Modifier.weight(1f),style=MaterialTheme.typography.titleLarge)
+                    TextButton(enabled=ready,onClick={
+                        edit("")
+                        pin=null
+                        snapPending=false
+                        update("pin",features(emptyList(),config))
+                        map.moveCamera(CameraUpdateFactory.newLatLngZoom(LatLng(25.24,46.75),13.0))
+                        refresh()
+                    }) { Text("نجد") }
+                    TextButton(onClick={setup=true}) { Text("الإعدادات") }
+                }
+                Row(Modifier.padding(horizontal=12.dp),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
+                    OutlinedTextField(query,::edit,Modifier.weight(1f),enabled=ready,singleLine=true,
+                        placeholder={Text("اسم معلم أو طريق")},
+                        keyboardOptions=KeyboardOptions(imeAction=ImeAction.Search),
+                        keyboardActions=KeyboardActions(onSearch={submit()}),
+                        trailingIcon={ if(query.isNotEmpty()) TextButton(onClick={
+                            edit("");pin=null;snapPending=false;update("pin",features(emptyList(),config));refresh()
+                        }) { Text("مسح") } })
+                    TextButton(onClick={submit()},enabled=ready){Text("بحث")}
+                }
+                if(loading || copying) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if(searchInfo.isNotBlank()) Text(searchInfo,Modifier.padding(horizontal=16.dp))
+                Spacer(Modifier.height(8.dp))
+                Box(Modifier.weight(1f)) {
+                    AndroidView(factory={view},modifier=Modifier.fillMaxSize())
+                    if(rows.isNotEmpty()) Surface(tonalElevation=4.dp,shadowElevation=6.dp) {
+                        LazyColumn(Modifier.fillMaxWidth().heightIn(max=245.dp)) {
+                            items(rows,key={it.key}) { p ->
+                                TextButton(onClick={select(p)},modifier=Modifier.fillMaxWidth()){
+                                    Text(p.name,Modifier.weight(1f))
+                                    Text(p.detail,style=MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
+                    }
+                }
+                Column(Modifier.padding(horizontal=16.dp,vertical=10.dp)) {
+                    Text(source,style=MaterialTheme.typography.labelLarge)
+                    Text(status,style=MaterialTheme.typography.bodySmall)
+                    Text("© OpenStreetMap contributors · Protomaps · Mapterhorn",fontSize=10.sp)
+                }
+            }
+            if(setup) AlertDialog(onDismissRequest={if(!copying) setup=false},
+                title={Text("مصادر الخريطة")},
+                text={Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                    Text("مفتاح الجلسة للبحث والأسماء. لا يُحفظ على الجهاز.",style=MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(key,{key=it.trim()},label={Text("X-API-Key")},singleLine=true,
+                        visualTransformation=PasswordVisualTransformation(),keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Password))
+                    Spacer(Modifier.height(12.dp))
+                    Text("بدون اتصال يمكنك عرض البلاط المحلي فقط.",style=MaterialTheme.typography.bodySmall)
+                    for((kind,title) in listOf("saudi-arabia" to "بلاط السعودية", "saudi-terrain" to "التضاريس الاختيارية","assets" to "ملف الداشبورد ZIP")) {
+                        val installed=if(kind=="assets") dir.isDirectory else local(kind)!=null
+                        TextButton(onClick={api.key=key;pickType=kind;picker.launch(arrayOf("*/*"))},enabled=!copying) {
+                            Text((if(installed) "تغيير " else "اختيار ")+title)
+                        }
+                    }
+                    Text(status,style=MaterialTheme.typography.bodySmall)
+                }},
+                confirmButton={Button(onClick={api.key=key;setup=false;reload()},enabled=!copying){Text("تطبيق")}},
+                dismissButton={TextButton(onClick={setup=false},enabled=!copying){Text("إغلاق")}})
+        }
+    }
+    override fun onStart(){super.onStart();view.onStart()}
+    override fun onResume(){super.onResume();view.onResume()}
+    override fun onPause(){view.onPause();super.onPause()}
+    override fun onStop(){view.onStop();super.onStop()}
+    override fun onLowMemory(){super.onLowMemory();view.onLowMemory()}
+    override fun onDestroy(){scope.cancel();api.key="";view.onDestroy();super.onDestroy()}
+    override fun onSaveInstanceState(out:Bundle){super.onSaveInstanceState(out);view.onSaveInstanceState(out);out.putString("pick",pickType)}
 }
